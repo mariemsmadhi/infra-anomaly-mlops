@@ -35,7 +35,8 @@ A model is only useful if it is deployed, monitored and kept up to date. This pr
 | Experiment tracking | MLflow (SQLite backend) | Parameters, metrics, model versions |
 | Serving | FastAPI + Uvicorn + Pydantic | `/predict`, `/health`, `/reload`, `/metrics` |
 | Containers | Docker + Docker Compose | Prometheus, Grafana, API |
-| Tests | pytest | API behavior with a small fake model |
+| Dependencies | Poetry | Locked dependencies for the API, training scripts and tests |
+| Tests | pytest | API smoke test with the bundled model |
 | Failure injection | stress-ng, fallocate | CPU, memory and disk incidents |
 
 ## Repository structure
@@ -45,9 +46,10 @@ A model is only useful if it is deployed, monitored and kept up to date. This pr
 ├── Vagrantfile                      # the two VMs
 ├── docker-compose.yml               # Prometheus, Grafana, API
 ├── Dockerfile                       # API image
+├── pyproject.toml                   # API, training and development dependencies
+├── poetry.lock                      # resolved versions for local runs and Docker
 ├── api/
-│   ├── main.py                      # FastAPI service + Prometheus metrics
-│   └── requirements.txt             # pinned to the training environment
+│   └── main.py                      # FastAPI service + Prometheus metrics
 ├── src/
 │   ├── collect_metrics.py           # Prometheus -> data/metrics.csv
 │   ├── train.py                     # training, MLflow tracking, model export
@@ -63,7 +65,7 @@ A model is only useful if it is deployed, monitored and kept up to date. This pr
 │   └── alert.rules.yml              # alert rules
 ├── grafana/provisioning/datasources/prometheus.yml
 ├── tests/                           # pytest
-└── models/current/                  # exported model (git-ignored)
+└── models/current/                  # bundled model and metadata
 ```
 
 ## Data and model
@@ -86,7 +88,7 @@ A model is only useful if it is deployed, monitored and kept up to date. This pr
 - **Model:** `Pipeline(StandardScaler, IsolationForest(n_estimators=200, contamination=0.01))`. It learns only from normal data, with no labeled failures.
 - **First evaluation:** synthetic anomalies are injected into the test set to compute recall, precision, F1, ROC-AUC and false-alarm rate. These are provisional; the real evaluation uses injected failures (below).
 - **MLflow:** each run logs parameters and metrics, and registers the model as `infra-anomaly-detector` with a version number.
-- **Export:** the model is saved to `models/current/` (`model.joblib` + `metadata.json`), which the API loads at startup or on `POST /reload`.
+- **Export:** training writes a candidate to `models/candidate/`. The API reads its configured `MODEL_DIR` (normally `models/current/`) at startup and on `POST /reload`.
 
 ## API
 
@@ -112,38 +114,98 @@ Invalid input returns `422` (for example CPU above 100 or an unknown server). No
 
 ## Quick start
 
-**Prerequisites:** VMware Fusion, Vagrant with the `vagrant-vmware-desktop` plugin and the Vagrant VMware Utility, Docker Desktop, Python 3.11+. Developed on an Apple Silicon Mac (arm64).
+### Local development
+
+Use Python 3.11–3.14 and Poetry 2.5.3. From the repository root:
 
 ```bash
-# 1. Python environment for the scripts
-python -m venv .venv && source .venv/bin/activate
-pip install pandas requests scikit-learn mlflow joblib fastapi "uvicorn[standard]" prometheus-client httpx pytest
+pipx install poetry==2.5.3  # once, if Poetry is missing
+poetry install
+poetry run python -m pytest -q
+poetry run uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
 
-# 2. Servers
+Open `http://127.0.0.1:8000/docs` to try the bundled model. Only load joblib files from trusted sources. Stop Uvicorn before starting the same API port with Docker.
+
+`poetry install` includes the `training` and `dev` groups. The Docker build installs only the main dependencies from the same lockfile. Keep `scikit-learn` compatible with the serialized model when updating dependencies.
+
+### Full monitoring lab
+
+The original VM setup uses VMware Fusion, Vagrant with the `vagrant-vmware-desktop` plugin, the Vagrant VMware Utility and Docker Desktop on an Apple Silicon Mac. The collection and training commands below replace the sample CSV and bundled model files.
+
+On Linux, install KVM/libvirt, Vagrant and the `vagrant-libvirt` plugin, then select the provider with `VAGRANT_DEFAULT_PROVIDER=libvirt vagrant up`. The same two guests use the private `192.168.56.0/24` addresses; configure host routing/firewall access from Prometheus before collecting. Resource limits remain one vCPU and 1 GiB RAM per VM. Verify with `vagrant status` and Node Exporter `/metrics`; stop with `vagrant halt`, and remove only this disposable lab with `vagrant destroy`. macOS continues to use VMware Fusion; do not run both providers against the same VM state directory.
+
+```bash
+# 1. Servers
 vagrant up --provider=vmware_desktop
 curl -s http://192.168.56.11:9100/metrics | head -3          # Node Exporter answers
 
-# 3. Monitoring stack and API
+# 2. Monitoring stack and API
 docker compose up -d --build
 # Prometheus: http://localhost:9090   Grafana: http://localhost:3000 (admin/admin)
 
-# 4. Collect normal data (let it run for 2-3 days for a meaningful model)
+# 3. Collect normal data (let it run for 2-3 days for a meaningful model)
 nohup bash scripts/generate_load.sh > /dev/null 2>&1 &
-python src/collect_metrics.py --hours 72
+poetry run python src/collect_metrics.py --hours 72
 
-# 5. Train, then load the model into the API
-python src/train.py
-mlflow ui --backend-store-uri sqlite:///mlflow.db            # http://localhost:5000
-curl -X POST localhost:8000/reload
+# 4. Train a candidate; the API continues serving its configured model
+poetry run python src/train.py
 curl -s localhost:8000/health
 
-# 6. Watch the servers live (keep this terminal open)
-python src/monitor.py
+# 5. Watch the servers live (keep this terminal open)
+poetry run python src/monitor.py
 ```
 
-Run the tests with `python -m pytest -q`.
+To inspect training runs, start `poetry run mlflow ui --backend-store-uri sqlite:///mlflow.db` in a separate terminal and open `http://localhost:5000`.
 
-> `api/requirements.txt` pins the library versions of the training environment. The model file is pickled, so the API container must use compatible versions.
+For offline development, run `poetry install` and `bash scripts/check.sh`. To enable the same pre-commit checks locally, run `git config core.hooksPath .githooks`. Produce a benchmark without a registry or live services:
+
+```bash
+poetry run python src/train.py --benchmark-only --seed 42 --out /tmp/infra-benchmark
+bash scripts/image_smoke.sh
+```
+
+The benchmark reserves the latest 20% of each server's samples. It writes labeled cases and a versioned manifest with SHA-256 fingerprints. Unmodified controls are assumed normal; observed anomaly rate is reported separately because the source has no ground-truth incident labels.
+
+### Scheduled collection and candidate training
+
+Run the Prefect fixture pipeline with its own temporary loopback server, SQLite registry and artifact directory. No Prometheus, Docker or external registry is needed:
+
+```bash
+workspace=$(mktemp -d)
+poetry run python -m src.orchestrate fixture --workspace "$workspace"
+poetry run python -m src.orchestrate fixture --workspace "$workspace"   # same version and run ID
+```
+
+Inspect the returned run in `poetry run mlflow ui --backend-store-uri "sqlite:///$workspace/registry.db" --port 15001`. Its `candidate/` artifacts contain the filtered source, labeled benchmark, manifest, model, and digest-bearing metadata. The fixture is historical; freshness checks apply only to live collections and training. To exclude known incidents, pass `--incidents /path/to/incidents.csv` (`vm,start_utc,duration_s`, timestamps with timezone).
+
+For **opt-in live operation**, use a separate Compose project. Set `PIPELINE_PROM_URL` to a URL reachable **from the runner**, and `PIPELINE_INCIDENTS` to the absolute path of the lab incident CSV (use a header-only file when there are no known incidents). Then:
+
+```bash
+docker compose -f compose.pipeline.yml up --build -d
+docker compose -f compose.pipeline.yml logs runner
+docker compose -f compose.pipeline.yml down
+```
+
+Prefect UI: `http://localhost:14200`; MLflow UI: `http://localhost:15000`. The runner serves both schedules: collection every hour at `:00` and training Sundays at `02:15` UTC. First collection requests 24 hours; subsequent queries overlap the previous watermark. Live collection requires at least 95% coverage per server and samples within five minutes. Training requires at least 100 clean rows per server and a snapshot no older than 75 minutes. Incomplete scrapes leave the last snapshot intact. One shared POSIX workspace per registry serializes writers; reruns reuse the registered candidate. The named volumes persist after `down`. Neither schedule promotes a model.
+
+## Observability and drift review
+
+The API exports bounded per-server prediction count, latency, anomaly-rate and last-prediction metrics. The opt-in `OPS_METRICS_FILE` textfile output records collection/training success and release outcomes; set it only to a directory already configured for a Prometheus Node Exporter textfile collector. Drift reports can emit a separate textfile metric. These outputs are disabled unless configured. The files under `observability/` are reference examples and are not mounted into or applied to the current local services.
+
+Compare a versioned training reference with a recent sample CSV (both need `timestamp`, `server` and the model feature columns; at least 100 rows per server):
+
+```bash
+poetry run python -m src.drift \\
+  --reference /path/to/versioned-reference.csv \\
+  --current /path/to/recent-samples.csv \\
+  --state .local/drift-state.json --report .local/drift-report.json \\
+  --metrics .local/drift.prom
+```
+
+Run daily from an approved scheduler. The default recommendation threshold is PSI ≥ 0.2 for at least 30% of features on two consecutive daily runs, followed by a seven-day cooldown. Persistent drift is a recommendation for review, not an automatic training or promotion. `--incidents incidents.csv` suppresses a recommendation during an active incident; `--outage` suppresses during an outage. The implementation uses PSI, not Evidently: the available Evidently release failed to import against the locked Pandas version. Pipeline and deployment events remain visible in their Prefect/MLflow records and release journal as well as optional textfile metrics. No dashboard, alert rule or notification route is enabled by these example files.
+
+The safe Alertmanager example discards notifications. To opt in to Telegram, create a private config from `observability/alertmanager-telegram.example.yml`, replace the chat ID, and mount the bot token from a secret file; never commit the token or test by sending a live alert. Do not replace the active local config without a separate approval.
 
 ## Failure injection and measurement
 
@@ -152,7 +214,7 @@ Detection quality is measured, not assumed. With `monitor.py` running in another
 ```bash
 scripts/inject_failure.sh cpu web01 120      # also: mem, disk ; any VM ; duration in seconds
 scripts/run_series.sh                         # several failures with calm pauses in between
-python src/measure_detection.py               # results table
+poetry run python src/measure_detection.py    # results table
 ```
 
 | Script | Role |
@@ -162,6 +224,16 @@ python src/measure_detection.py               # results table
 | `measure_detection.py` | Compares the two files: detected or not, detection time, and the false-alarm rate outside failure windows |
 
 The injector and the monitor are independent: the model is never told a failure is coming.
+
+For the guarded reliability suite, first inspect the complete offline plan; this command does not contact Vagrant, guests, the API or the host:
+
+```bash
+bash scripts/reliability.sh --dry-run --target web01 --target db01
+```
+
+A live run is only for VMs provisioned from this repository and explicitly allowlisted, tagged, disposable targets. It requires `--execute`, one `--allow-target` per target, and a running Vagrant guest with `/etc/infra-anomaly-lab`, `stress-ng`, `tc` and at least 2 GiB free on `/`. Each scenario is limited to 120 seconds and separated by at least 180 seconds. Guest commands install cleanup traps for temporary disk/network changes and exporter restart. API outage is listed in the dry-run plan but deliberately not executed because this repository has no isolated API-fault lab. Do not use the script against the host, existing services or non-lab VMs.
+
+After an approved manual run, export recorded results as CSV or JSON with `poetry run python -m src.measure_detection --format csv --out reports/reliability.csv` or `--format json --out reports/reliability.json`. Unrun scenario/server pairs are marked `unmeasured`; alert delay and recovery time still require separate Prometheus/Alertmanager observations. The script was dry-run tested only here; no VM was faulted.
 
 ### Results
 
@@ -189,7 +261,7 @@ Alert rules live in `prometheus/alert.rules.yml` and are evaluated by Prometheus
 | `NoPredictionsReceived` | no predictions for 2 m | `monitor.py` is stopped: nothing is watching |
 | `NodeExporterDown` | `up{job="node"} == 0` for 1 m | A server is unreachable |
 
-**Current status:** alerts fire in Prometheus. **Notification delivery (Telegram or Slack through Alertmanager) is not configured yet**; it is on the roadmap.
+**Current status:** the existing local Prometheus rules remain active; the additional rules, dashboard and Alertmanager examples in `observability/` are not applied. Notification delivery is not enabled. Telegram requires a private secret file and explicit operator configuration.
 
 ## Known limitations
 
@@ -222,7 +294,7 @@ Alert rules live in `prometheus/alert.rules.yml` and are evaluated by Prometheus
 | `node_exporter` fails with "Start request repeated too quickly" | Wrong-architecture binary (amd64 on an arm64 VM) | Remove `/usr/local/bin/node_exporter`, `systemctl reset-failed node_exporter`, run `vagrant provision` |
 | VMware error "Cannot open the disk ... Directory not empty" | Stale `.lck` lock after an unclean shutdown | `find .vagrant -name "*.lck" -exec rm -rf {} +`, then `vagrant up` |
 | Prometheus target `api:8000` down ("no such host") | The `api` container is not running | `docker compose ps -a`, `docker compose logs api` |
-| `/health` shows `model_loaded: false` | No exported model yet | `python src/train.py`, then `curl -X POST localhost:8000/reload` |
+| `/health` shows `model_loaded: false` | Missing or incompatible model | Verify `MODEL_DIR` points to the bundled or approved model, then `curl -X POST localhost:8000/reload` |
 | `measure_detection.py` shows `-` for the score | The monitor was not running during the failure | Re-run the failure with `monitor.py` open |
 
 ## Author

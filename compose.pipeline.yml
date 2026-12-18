@@ -1,0 +1,42 @@
+name: infra-training
+x-runtime: &runtime
+  build:
+    context: .
+    dockerfile: Dockerfile.pipeline
+  environment:
+    PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+services:
+  prefect:
+    <<: *runtime
+    environment:
+      PREFECT_HOME: /state
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+      PREFECT_SERVER_UI_API_URL: http://localhost:14200/api
+    command: prefect server start --host 0.0.0.0
+    ports: ["127.0.0.1:14200:4200"]
+    volumes: [prefect-state:/state]
+  mlflow:
+    <<: *runtime
+    command: >-
+      mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////state/registry.db
+      --artifacts-destination /state/artifacts --allowed-hosts mlflow:5000,localhost:15000,127.0.0.1:15000
+    ports: ["127.0.0.1:15000:5000"]
+    volumes: [mlflow-state:/state]
+  runner:
+    <<: *runtime
+    restart: on-failure
+    depends_on: [prefect, mlflow]
+    environment:
+      PREFECT_API_URL: http://prefect:4200/api
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    command: ["python", "-m", "src.orchestrate", "serve", "--workspace", "/state",
+              "--url", "${PIPELINE_PROM_URL:?set the reachable Prometheus URL}",
+              "--tracking-uri", "http://mlflow:5000", "--incidents", "/config/incidents.csv"]
+    volumes:
+      - runner-state:/state
+      - ${PIPELINE_INCIDENTS:?set path to incident CSV}:/config/incidents.csv:ro
+volumes:
+  prefect-state:
+  mlflow-state:
+  runner-state:

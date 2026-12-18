@@ -1,0 +1,30 @@
+name: Offline checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install poetry==2.5.3 && poetry install --no-interaction
+      - run: bash scripts/check.sh --junitxml=reports/tests.xml
+      - run: shellcheck --severity=error scripts/*.sh .githooks/pre-commit
+      - run: poetry run python src/train.py --benchmark-only --out reports
+      - name: Evaluate disposable candidate
+        run: |
+          poetry run python -m src.orchestrate fixture --workspace "$RUNNER_TEMP/fixture" > fixture.log
+          decision=$(find "$RUNNER_TEMP/fixture/artifacts" -name decision.json -print -quit)
+          cp "$decision" reports/fixture-decision.json
+          jq '{accepted, failures}' "$decision" >> "$GITHUB_STEP_SUMMARY"
+      - run: bash scripts/image_smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-evidence
+          path: reports/

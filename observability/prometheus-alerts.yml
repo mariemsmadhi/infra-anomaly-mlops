@@ -1,0 +1,74 @@
+groups:
+  - name: anomaly-service
+    rules:
+      - alert: AnomalyApiDown
+        expr: up{job="anomaly-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Anomaly API is unavailable"
+          description: "Prometheus cannot scrape the prediction API."
+
+      - alert: AnomalyModelNotLoaded
+        expr: anomaly_model_loaded == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The anomaly API has no model loaded"
+          description: "The API is serving no predictions."
+
+      - alert: NoPredictionsReceived
+        expr: absent(anomaly_predictions_total) or sum(rate(anomaly_predictions_total[2m])) == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No predictions received"
+          description: "The monitor may be stopped or unable to reach the API."
+
+      - alert: ElevatedAnomalyRate
+        expr: anomaly_rate_5m > 0.2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated anomaly rate on {{ $labels.server }}"
+          description: "Review recent samples and active incidents before retraining."
+
+      - alert: PersistentFeatureDrift
+        expr: infra_drift_detected == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Persistent feature drift detected"
+          description: "The drift report recommends review; it does not promote or train a model."
+
+      - alert: PipelineRunFailed
+        expr: infra_pipeline_last_run_success == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The {{ $labels.stage }} pipeline failed"
+          description: "Inspect the Prefect or local run logs before retrying."
+
+      - alert: ReleaseRolledBack
+        expr: infra_deployment_last_outcome{outcome="rolled_back"} == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A model release was rolled back"
+          description: "Serving recovery was verified; inspect the release journal."
+
+      - alert: NodeExporterDown
+        expr: up{job="node"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node Exporter is unavailable on {{ $labels.instance_name }}"
+          description: "The server's latest metrics cannot be collected."

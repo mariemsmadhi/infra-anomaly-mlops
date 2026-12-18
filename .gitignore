@@ -5,4 +5,6 @@ mlruns/
 logs/
 .venv
 .vagrant
-.github
+.pytest_cache/
+.ruff_cache/
+models/candidate/

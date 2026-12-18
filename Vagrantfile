@@ -16,6 +16,11 @@ Vagrant.configure("2") do |config|
         v.gui = false
       end
 
+      node.vm.provider "libvirt" do |v|
+        v.memory = 1024
+        v.cpus = 1
+      end
+
       node.vm.provision "shell", path: "scripts/provision.sh", args: [name]
     end
   end

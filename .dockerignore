@@ -8,3 +8,4 @@ mlartifacts
 mlruns
 __pycache__
 tests
+.local

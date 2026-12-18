@@ -1,0 +1,46 @@
+[project]
+name = "infra-anomaly-mlops"
+version = "0.1.0"
+description = "Train and serve an anomaly detector for Linux server metrics."
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    # Prefect 3.8's server uses Body(min_items=...), removed in newer FastAPI.
+    "fastapi>=0.139,<0.140",
+    "joblib>=1.6,<2",
+    "pandas>=3.1,<4",
+    "prometheus-client>=0.27,<1",
+    "pydantic>=2.14,<3",
+    # Match the scikit-learn version used to serialize models/current/model.joblib.
+    "scikit-learn==1.9.1",
+    "uvicorn[standard]>=0.58,<1",
+]
+
+[tool.poetry]
+package-mode = false
+
+[dependency-groups]
+training = [
+    "mlflow>=3.18,<4",
+    "numpy>=2,<3",
+    "requests>=2.34,<3",
+]
+dev = [
+    "httpx2>=2,<3",
+    "pytest>=8,<10",
+    "ruff>=0.13,<1",
+]
+orchestration = [
+    "prefect>=3.6,<4",
+    "pandera[pandas]>=0.27,<1",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

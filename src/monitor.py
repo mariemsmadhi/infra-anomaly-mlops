@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+
 from collect_metrics import QUERIES
 
 PROM = os.environ.get("PROM_URL", "http://localhost:9090")
