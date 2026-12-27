@@ -7,7 +7,7 @@ ARCH="$(dpkg --print-architecture)"   # amd64 ou arm64
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y curl stress-ng
+apt-get install -y curl stress-ng iproute2
  
  
 # --- Node Exporter (toutes les VMs) ---
@@ -51,4 +51,5 @@ case "$ROLE" in
     ;;
 esac
 
+install -m 0644 /dev/null /etc/infra-anomaly-lab
 echo "Provisioning of ${ROLE} done."

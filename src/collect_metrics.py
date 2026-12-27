@@ -1,7 +1,9 @@
 """Export server metrics from Prometheus to a CSV file."""
+
 import argparse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import pandas as pd
 import requests
@@ -18,9 +20,9 @@ QUERIES = {
 }
 
 
-def query_range(query, start, end, step):
+def query_range(query, start, end, step, url=PROM):
     r = requests.get(
-        f"{PROM}/api/v1/query_range",
+        f"{url.rstrip('/')}/api/v1/query_range",
         params={"query": query, "start": start.timestamp(), "end": end.timestamp(), "step": step},
         timeout=60,
     )
@@ -36,33 +38,46 @@ def query_range(query, start, end, step):
     return rows
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--hours", type=int, default=72, help="how far back to collect")
-    parser.add_argument("--step", type=int, default=60, help="seconds between points")
-    parser.add_argument("--out", default="data/metrics.csv")
-    args = parser.parse_args()
-
-    end = datetime.now(timezone.utc)
-    start = end - timedelta(hours=args.hours)
+def collect(start, end, step=60, url=PROM):
+    if step <= 0 or start >= end:
+        raise ValueError("A positive step and nonempty time interval are required")
     chunk = timedelta(hours=6)  # small requests, Prometheus limits points per query
 
     frames = []
     for name, query in QUERIES.items():
         rows, t = [], start
         while t < end:
-            rows += query_range(query, t, min(t + chunk, end), args.step)
-            t += chunk
+            chunk_end = min(t + chunk, end)
+            rows += query_range(query, t, chunk_end, step, url)
+            steps = int((chunk_end - t).total_seconds() // step) + 1
+            t += timedelta(seconds=steps * step)
         df = pd.DataFrame(rows, columns=["timestamp", "server", name])
-        frames.append(df.drop_duplicates(["timestamp", "server"]))
+        if df.duplicated(["timestamp", "server"]).any():
+            raise ValueError(f"Ambiguous {name} series for a server and timestamp")
+        frames.append(df)
 
     data = frames[0]
     for df in frames[1:]:
         data = data.merge(df, on=["timestamp", "server"], how="outer")
-    data = data.sort_values(["server", "timestamp"]).dropna()
+    return data.sort_values(["server", "timestamp"])
 
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    data.to_csv(args.out, index=False)
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hours", type=int, default=72)
+    parser.add_argument("--step", type=int, default=60)
+    parser.add_argument("--url", default=PROM)
+    parser.add_argument("--out", default="data/metrics.csv")
+    args = parser.parse_args()
+    end = datetime.now(timezone.utc)
+    data = collect(end - timedelta(hours=args.hours), end, args.step, args.url)
+    if data.empty or data.isna().any().any() or set(data.server) != {"web01", "db01"}:
+        raise ValueError("Incomplete scrape; keeping previous CSV")
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=out.parent, mode="w", delete=False) as staging:
+        data.to_csv(staging, index=False)
+    Path(staging.name).replace(out)
 
     print(f"Saved {len(data)} rows to {args.out}")
     print(data.groupby("server")["timestamp"].agg(["count", "min", "max"]))
